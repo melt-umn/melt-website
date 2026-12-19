@@ -1,0 +1,114 @@
+# melt-website's CI, in place of its Jenkinsfile: builds the site, and
+# publishes master's at https://attribute-gramma.rs/ (which used to be
+# melt.cs.umn.edu).
+#
+# Silver's CI calls this too, after deploying develop's docs, as Jenkins
+# rebuilt the site after Silver. Either way, the site gets the docs Silver's CI
+# last deployed.
+#
+# Jobs run on melt-umn's self-hosted runners (see Silver's ci.yml), where
+# [self-hosted, melt-deploy] is the only one that can write the site. Pull
+# requests from forks run on them too, so they wait for a maintainer's
+# approval.
+
+name: Site
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Publish this build, as a push to master does.
+        type: boolean
+        default: false
+  workflow_call:
+
+permissions:
+  contents: read
+
+# Rather than bash -e, so a failure in a pipeline fails the step too.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    # Pull requests from branches in this repo already build on push, so only
+    # forks' pull requests build here.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: [self-hosted, melt]
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # From Silver's CI, the site as published.
+          repository: melt-umn/melt-website
+          ref: ${{ github.event.repository.name == 'silver' && 'master' || '' }}
+      - id: commit
+        run: echo "commit=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+
+      - name: Get Hugo and the theme
+        run: |
+          # They come from GitHub, which sometimes fails requests or leaves
+          # them hanging; this tries again.
+          for try in 1 2 3 4 5; do
+            timeout 300 ./setup-build-env && break
+            [ "$try" = 5 ] && exit 1
+            sleep $((try * 10 + RANDOM % 10))
+          done
+
+      # The runners can read the artifact store, but only deploy can write it.
+      - name: Get Silver's docs
+        run: DOCPATH="$MELT_ARTIFACTS/custom-silver-doc/" ./fetch-docs
+
+      - name: Build the site
+        env:
+          # Where it's published, rather than config.toml's melt.cs.umn.edu.
+          HUGO_BASEURL: https://attribute-gramma.rs/
+        run: ./build-site
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: website
+          path: public/
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    # Silver's CI only calls this after it deploys.
+    if: >-
+      github.event.repository.name == 'silver' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+      inputs.deploy == true
+    runs-on: [self-hosted, melt-deploy]
+    concurrency:
+      group: melt-website-deploy
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: website
+          path: public
+      - env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          sites="$MELT_ARTIFACTS/site"
+          # Each build gets its own directory, and current, which nginx serves,
+          # switches to it all at once, so nobody gets a mix of two.
+          name="$(date -u +%Y%m%dT%H%M%SZ)-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          cp -r public "$sites/.$name"
+          mv -T "$sites/.$name" "$sites/$name"
+          printf 'commit=%s\nrun=%s\n' "$COMMIT" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            >"$sites/$name.provenance"
+          ln -sfn "$name" "$sites/.current.new"
+          mv -T "$sites/.current.new" "$sites/current"
+          # Builds are removed a day after they're made, so not while another
+          # run might still be switching to one.
+          find "$sites" -mindepth 1 -maxdepth 1 -mmin +1440 \
+            ! -name current ! -name "$name" ! -name "$name.provenance" \
+            -exec rm -rf {} +
+          echo "Published melt-website [${COMMIT:0:9}](https://github.com/melt-umn/melt-website/commit/$COMMIT) at https://attribute-gramma.rs/." >>"$GITHUB_STEP_SUMMARY"
